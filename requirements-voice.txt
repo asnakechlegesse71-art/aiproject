@@ -1,0 +1,10 @@
+# LiveKit inbound-call agent (voice_agent/). Separate from the Django requirements.txt on purpose.
+# livekit-agents >= 1.3 is required for AgentServer / @server.rtc_session.
+livekit-agents>=1.3
+livekit-api>=1.0
+livekit-plugins-silero>=1.3
+# Addis AI official SDK (used for the streaming chat endpoint)
+addisai
+python-dotenv>=1.0
+# tests
+pytest>=8

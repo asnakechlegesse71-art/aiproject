@@ -1,0 +1,11 @@
+# livekit-server config (keys are supplied via the LIVEKIT_KEYS environment variable, see docker-compose.yml).
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 60000
+  use_external_ip: false
+redis:
+  address: localhost:6379      # required: livekit-sip finds the server through the same Redis
+logging:
+  level: info
