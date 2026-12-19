@@ -67,12 +67,21 @@ class LiveUtterance:
         self._error: Exception | None = None
         self._created = asyncio.Event()
         self._reader: asyncio.Task | None = None
+        self._seen: set[str] = set()
 
     @property
     def partial_text(self) -> str:
         return self._partial
 
-    async def open(self, ticket: str, *, timeout: float = 5.0) -> None:
+    @property
+    def alive(self) -> bool:
+        """False once the reader stopped (socket closed / error / completed)."""
+        return self._reader is not None and not self._reader.done()
+
+    def set_on_partial(self, cb: Callable[[str], None] | None) -> None:
+        self._on_partial = cb
+
+    async def open(self, ticket: str, *, timeout: float = 8.0) -> None:
         await self._ws.send_str(json.dumps({"type": "session.authenticate", "token": ticket}))
         self._reader = asyncio.create_task(self._read_loop(), name="addis-scribe-reader")
         try:
@@ -90,6 +99,9 @@ class LiveUtterance:
                 if event is None:
                     break
                 etype = event.get("type", "")
+                self._seen.add(etype)
+                if etype not in ("transcript.partial",):
+                    log.info("scribe event: %s", etype)
                 if etype == "session.created":
                     self._created.set()
                 elif etype == "transcript.partial":
@@ -121,8 +133,12 @@ class LiveUtterance:
             del self._pending[:PCM_CHUNK_BYTES]
             await self._ws.send_bytes(chunk)
 
-    async def finish(self, *, timeout: float = 3.0) -> str:
-        """Flush remaining audio, request the final transcript, and wait for it."""
+    async def finish(self, *, timeout: float = 2.5) -> str:
+        """Flush remaining audio, request the final transcript, and wait for it.
+
+        If ``transcript.completed`` does not arrive in time but partial transcripts did, the last partial is
+        used (better than losing the utterance). With neither, ScribeError is raised so the caller can fall back
+        to the batch endpoint."""
         if self._pending:
             await self._ws.send_bytes(bytes(self._pending))
             self._pending.clear()
@@ -130,9 +146,16 @@ class LiveUtterance:
         try:
             await asyncio.wait_for(self._done.wait(), timeout)
         except asyncio.TimeoutError as exc:
-            raise ScribeError("Timed out waiting for transcript.completed") from exc
-        finally:
+            if self._partial.strip():
+                log.warning("transcript.completed not received in %.1fs (events seen: %s); using last partial",
+                            timeout, sorted(self._seen))
+                await self.abort()
+                return self._partial.strip()
+            log.warning("transcript.completed not received in %.1fs and no partials (events seen: %s)",
+                        timeout, sorted(self._seen))
             await self.abort()
+            raise ScribeError("Timed out waiting for transcript.completed") from exc
+        await self.abort()
         if self._error and self._final is None:
             raise ScribeError(str(self._error))
         return (self._final if self._final is not None else self._partial).strip()

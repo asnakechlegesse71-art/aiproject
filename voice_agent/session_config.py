@@ -18,7 +18,7 @@ def session_kwargs(param_names: Iterable[str], *, user_away_timeout: float) -> d
     if "turn_handling" in names:
         out["turn_handling"] = {
             "turn_detection": "vad",
-            "endpointing": {"min_delay": 0.5, "max_delay": 4.0},
+            "endpointing": {"min_delay": 0.3, "max_delay": 3.0},
             "interruption": {
                 "enabled": True,
                 "mode": "vad",
@@ -32,12 +32,14 @@ def session_kwargs(param_names: Iterable[str], *, user_away_timeout: float) -> d
             "turn_detection": "vad",
             "allow_interruptions": True,
             "min_interruption_duration": 0.4,
-            "min_endpointing_delay": 0.5,
-            "max_endpointing_delay": 4.0,
+            "min_endpointing_delay": 0.3,
+            "max_endpointing_delay": 3.0,
             "resume_false_interruption": True,
             "false_interruption_timeout": 1.5,
         }
         out.update({k: v for k, v in legacy.items() if k in names})
+    if "preemptive_generation" in names:      # start the LLM before the turn is fully confirmed
+        out["preemptive_generation"] = True
     if "user_away_timeout" in names:
         out["user_away_timeout"] = user_away_timeout
     return out

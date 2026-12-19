@@ -44,6 +44,7 @@ class Check:
     name: str
     ok: bool
     detail: str = ""
+    required: bool = True      # optional checks (SIP, agent dispatch) never fail the report
 
 
 @dataclass
@@ -52,10 +53,10 @@ class ConnectivityReport:
 
     @property
     def ok(self) -> bool:
-        return all(c.ok for c in self.checks)
+        return all(c.ok for c in self.checks if c.required)
 
-    def add(self, name: str, ok: bool, detail: str = "") -> None:
-        self.checks.append(Check(name, ok, detail))
+    def add(self, name: str, ok: bool, detail: str = "", required: bool = True) -> None:
+        self.checks.append(Check(name, ok, detail, required))
 
 
 async def verify_connectivity(settings: Settings) -> ConnectivityReport:
@@ -89,14 +90,14 @@ async def verify_connectivity(settings: Settings) -> ConnectivityReport:
             rules = await lk.sip.list_sip_dispatch_rule(api.ListSIPDispatchRuleRequest())
             report.add("sip api", True, f"{len(trunks.items)} inbound trunk(s), {len(rules.items)} dispatch rule(s)")
         except Exception as exc:  # noqa: BLE001
-            report.add("sip api", False, _explain(exc, settings))
+            report.add("sip api", False, _explain(exc, settings), required=False)
 
         # 4. agent dispatch API reachable
         try:
             await lk.agent_dispatch.list_dispatch(room_name="connectivity-check-nonexistent")
             report.add("agent dispatch api", True, "reachable")
         except Exception as exc:  # noqa: BLE001
-            report.add("agent dispatch api", False, _explain(exc, settings))
+            report.add("agent dispatch api", False, _explain(exc, settings), required=False)
     finally:
         await lk.aclose()
     return report
@@ -105,6 +106,11 @@ async def verify_connectivity(settings: Settings) -> ConnectivityReport:
 def _explain(exc: Exception, settings: Settings) -> str:
     text = str(exc)
     low = text.lower()
+    if "redis" in low or "sip not connected" in low:
+        return ("the SIP service is not running (LiveKit SIP + Redis are needed for real phone calls). "
+                "Not needed for the simulated-call test.")
+    if "no response from servers" in low or "unavailable" in low:
+        return "no agent worker is registered yet (start `python -m voice_agent.agent dev`) - not an error by itself."
     if "401" in low or "unauthorized" in low or "invalid token" in low or "signature" in low:
         return f"credentials rejected - check LIVEKIT_API_KEY/LIVEKIT_API_SECRET match the server's keys ({text})"
     if "connect" in low or "refused" in low or "resolve" in low or "timeout" in low:

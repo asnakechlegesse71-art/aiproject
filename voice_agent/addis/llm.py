@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -107,6 +108,8 @@ class LLMStream(llm.LLMStream):
                     except Exception:  # noqa: BLE001
                         pass
 
+        t_start = time.monotonic()
+        first = True
         thread = threading.Thread(target=worker, name="addis-llm-stream", daemon=True)
         thread.start()
         try:
@@ -120,6 +123,9 @@ class LLMStream(llm.LLMStream):
                         raise APIStatusError(message=f"Addis chat error: {item}", status_code=status, body=None,
                                              retryable=status in (429, 500, 502, 503, 504)) from item
                     raise APIConnectionError(f"Addis chat failed: {item}") from item
+                if first:
+                    first = False
+                    log.info("Addis LLM first token after %.0f ms", (time.monotonic() - t_start) * 1000)
                 self._event_ch.send_nowait(llm.ChatChunk(
                     id=request_id, delta=llm.ChoiceDelta(role="assistant", content=item)))
         finally:

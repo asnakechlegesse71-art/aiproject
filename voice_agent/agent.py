@@ -38,7 +38,8 @@ server = AgentServer()
 
 def prewarm(proc: JobProcess) -> None:
     """Load the VAD once per worker process, not per call."""
-    proc.userdata["vad"] = silero.VAD.load()
+    proc.userdata["vad"] = silero.VAD.load(min_silence_duration=0.4)
+    import addisai  # noqa: F401  (pre-import: avoids blocking the event loop on the first call)
 
 
 server.setup_fnc = prewarm
@@ -73,10 +74,10 @@ async def inbound_call(ctx: JobContext) -> None:
 
     is_sip = participant.kind == SIP_KIND
     caller: CallerInfo = extract_caller(participant.identity, dict(participant.attributes), is_sip=is_sip)
-    if not is_sip and "sip.phoneNumber" not in participant.attributes:
-        log.error("Participant %s is not a SIP caller; refusing", participant.identity)
-        ctx.shutdown(reason="not-sip")
-        return
+    # wait_for_caller() only returns a non-SIP participant when ALLOW_SIMULATED_CALLERS=true
+    # (simulate command / console mode), so no further check is needed here.
+    if not is_sip:
+        log.warning("Non-SIP test caller %s accepted (ALLOW_SIMULATED_CALLERS=true)", participant.identity)
     log.info("Incoming call: caller=%s dialed=%s sip_call_id=%s status=%s", mask_number(caller.caller_number),
              caller.dialed_number or "?", caller.sip_call_id or "?", caller.call_status or "?")
 

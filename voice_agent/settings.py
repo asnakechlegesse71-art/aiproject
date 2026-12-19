@@ -90,7 +90,7 @@ class AddisSettings:
     api_key: str = ""
     base_url: str = "https://api.addisassistant.com"
     stt_backend: str = "turbo"
-    stt_mode: str = "live"  # "live" (Scribe WebSocket per utterance, batch fallback) or "batch"
+    stt_mode: str = "batch"  # "batch" (default, reliable) or "live" (Scribe WebSocket per utterance, batch fallback)
     stt_chunk: str = "320ms"
     llm_temperature: float = 0.3
     llm_max_tokens: int = 220
@@ -190,7 +190,7 @@ def load_settings(env: Mapping[str, str] | None = None, *, require_livekit: bool
         api_key=env.get("ADDIS_API_KEY", "").strip(),
         base_url=(env.get("ADDIS_BASE_URL", "").strip() or AddisSettings.base_url).rstrip("/"),
         stt_backend=env.get("ADDIS_STT_BACKEND", "").strip() or "turbo",
-        stt_mode=(env.get("ADDIS_STT_MODE", "").strip() or "live").lower(),
+        stt_mode=(env.get("ADDIS_STT_MODE", "").strip() or "batch").lower(),
         stt_chunk=env.get("ADDIS_STT_CHUNK", "").strip() or "320ms",
         llm_temperature=_float(env, "ADDIS_LLM_TEMPERATURE", 0.3),
         llm_max_tokens=_int(env, "ADDIS_LLM_MAX_TOKENS", 220),

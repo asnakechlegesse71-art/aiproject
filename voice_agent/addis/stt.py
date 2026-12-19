@@ -16,6 +16,7 @@ import asyncio
 import collections
 import json
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -41,6 +42,8 @@ log = logging.getLogger("voice_agent.addis.stt")
 
 SAMPLE_RATE = 16000
 PRE_ROLL_SECONDS = 0.3
+SPARE_MAX_AGE = 45.0   # seconds an idle spare session is trusted before being replaced
+BATCH_CHUNK = "1120ms"   # HTTP default; allowed: 320ms | 1120ms
 
 
 @dataclass
@@ -89,6 +92,8 @@ class STT(stt.STT):
                               backend=backend, chunk=chunk, mode=mode)
         self._vad = vad
         self._session = http_session
+        self._spare: tuple[LiveUtterance, str, float] | None = None
+        self._spare_task: asyncio.Task | None = None
 
     @property
     def model(self) -> str:
@@ -111,12 +116,12 @@ class STT(stt.STT):
     async def _transcribe_pcm(self, pcm: bytes, sample_rate: int, language: str, conn_options: APIConnectOptions) -> str:
         form = aiohttp.FormData()
         form.add_field("audio", pcm16_to_wav(pcm, sample_rate), filename="utterance.wav", content_type="audio/wav")
-        form.add_field("language", language)
-        form.add_field("backend", self._opts.backend)
-        form.add_field("request_id", f"lk-{uuid.uuid4().hex}")
+        # Addis takes these as QUERY parameters (not form fields): backend, chunk, request_id, language.
+        params = {"backend": self._opts.backend, "chunk": BATCH_CHUNK, "language": language,
+                  "request_id": f"lk-{uuid.uuid4().hex}"}
         try:
             async with self._http().post(
-                f"{self._opts.base_url}/api/v1/scribe/transcribe", data=form,
+                f"{self._opts.base_url}/api/v1/scribe/transcribe", data=form, params=params,
                 headers={"x-api-key": self._opts.api_key},
                 timeout=aiohttp.ClientTimeout(total=conn_options.timeout),
             ) as resp:
@@ -161,7 +166,43 @@ class STT(stt.STT):
             ws = await self._http().ws_connect(url, heartbeat=20)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ScribeError(f"live session unavailable: {exc}") from exc
-        return LiveUtterance(_AiohttpWs(ws), on_partial=on_partial)
+        lu = LiveUtterance(_AiohttpWs(ws), on_partial=on_partial)
+        await lu.open(ticket)          # session.authenticate -> wait for session.created (~1-4 s)
+        return lu
+
+    # ---- warm spare session: opening takes seconds, so keep one ready between utterances -------
+    def prewarm_live(self, language: str | None = None) -> None:
+        """Open a spare live session in the background (no-op if one is fresh or already opening)."""
+        if self._opts.mode != "live":
+            return
+        lang = language or self._opts.language
+        sp = self._spare
+        if sp and sp[0].alive and sp[1] == lang and time.monotonic() - sp[2] < SPARE_MAX_AGE:
+            return
+        if self._spare_task and not self._spare_task.done():
+            return
+        self._spare_task = asyncio.create_task(self._warm(lang), name="addis-scribe-warm")
+
+    async def _warm(self, lang: str) -> None:
+        try:
+            lu = await self._open_live(lang)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Addis live STT pre-warm failed: %s", exc)
+            return
+        old, self._spare = self._spare, (lu, lang, time.monotonic())
+        if old:
+            await old[0].abort()
+        log.info("Addis live STT spare session ready")
+
+    async def _take_live(self, language: str, on_partial=None) -> LiveUtterance:
+        sp, self._spare = self._spare, None
+        if sp and sp[0].alive and sp[1] == language and time.monotonic() - sp[2] < SPARE_MAX_AGE:
+            sp[0].set_on_partial(on_partial)
+            return sp[0]
+        if sp:
+            await sp[0].abort()
+        log.info("No warm Addis live session; opening one now (slow path)")
+        return await self._open_live(language, on_partial=on_partial)
 
 
 def _final_event(text: str, language: str) -> stt.SpeechEvent:
@@ -203,7 +244,7 @@ class SpeechStream(stt.RecognizeStream):
             pre_roll.clear()
             pre_roll_bytes = 0
             try:
-                lu = await self._addis._open_live(self._language, on_partial=interim)
+                lu = await self._addis._take_live(self._language, on_partial=interim)
                 for chunk in snapshot:
                     await lu.push(chunk)
                 while utter_buf:                      # drain audio that arrived while connecting
@@ -258,7 +299,9 @@ class SpeechStream(stt.RecognizeStream):
                     text = ""
                     if live is not None and not live_failed:
                         try:
+                            t0 = time.monotonic()
                             text = await live.finish()
+                            log.info("live STT finish took %.0f ms -> %r", (time.monotonic() - t0) * 1000, text[:60])
                         except Exception as exc:  # noqa: BLE001
                             _mark_failed(exc)
                     if live is not None and live_failed:
@@ -269,16 +312,24 @@ class SpeechStream(stt.RecognizeStream):
                             text = await self._addis._transcribe_pcm(
                                 bytes(merged.data), merged.sample_rate, self._language, self._conn_options)
                         except Exception as exc:  # noqa: BLE001
-                            log.error("Addis batch STT failed: %s", exc)
-                            raise
+                            # Never let one failed utterance end the call: log it and keep listening.
+                            log.error("Addis batch STT failed for one utterance (call continues): %s", exc)
+                            text = ""
                     live = None
+                    self._addis.prewarm_live(self._language)      # ready before the caller's next turn
                     self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.END_OF_SPEECH))
                     if text:
                         self._event_ch.send_nowait(_final_event(text, self._language))
 
-        tasks = [asyncio.create_task(forward_input()), asyncio.create_task(consume_vad())]
+        async def keep_warm() -> None:
+            while True:
+                self._addis.prewarm_live(self._language)
+                await asyncio.sleep(15)
+
+        tasks = [asyncio.create_task(forward_input()), asyncio.create_task(consume_vad()),
+                 asyncio.create_task(keep_warm())]
         try:
-            await asyncio.gather(*tasks)
+            await asyncio.gather(*tasks[:2])
         finally:
             await utils.aio.cancel_and_wait(*tasks)
             if live is not None:

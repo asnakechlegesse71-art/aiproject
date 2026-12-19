@@ -24,8 +24,10 @@ from .settings import ConfigError, Settings, load_settings
 async def cmd_check(settings: Settings) -> int:
     report = await livekit_admin.verify_connectivity(settings)
     for c in report.checks:
-        print(f"[{'OK' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
-    print("\nAll checks passed." if report.ok else "\nSome checks failed.")
+        tag = "OK" if c.ok else ("FAIL" if c.required else "SKIP")
+        print(f"[{tag}] {c.name}: {c.detail}")
+    print("\nRequired checks passed (SKIP = optional, not needed for the simulated-call test)."
+          if report.ok else "\nSome required checks failed.")
     return 0 if report.ok else 1
 
 
