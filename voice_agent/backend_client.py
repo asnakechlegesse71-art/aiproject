@@ -92,3 +92,16 @@ class BackendClient:
     async def create_callback(self, org_id: str, call_id: str, *, caller_number: str, note: str | None = None) -> dict:
         return await self._request("POST", f"/internal/organizations/{org_id}/callback-requests",
                                    {"call_id": call_id, "caller_number": caller_number, "note": note})
+
+    # ---- appointments (NEW endpoints that the Django backend must provide: see APPOINTMENTS_API.md) ----
+    async def create_appointment(self, org_id: str, payload: dict) -> dict:
+        return await self._request("POST", f"/internal/organizations/{org_id}/appointments", payload)
+
+    async def find_appointments(self, org_id: str, *, caller_number: str) -> list:
+        from urllib.parse import quote
+        path = f"/internal/organizations/{org_id}/appointments?caller_number={quote(caller_number)}&status=upcoming"
+        return await self._request("GET", path) or []
+
+    async def cancel_appointment(self, org_id: str, appointment_id: str, *, call_id: str | None) -> dict:
+        return await self._request("POST", f"/internal/organizations/{org_id}/appointments/{appointment_id}/cancel",
+                                   {"call_id": call_id})

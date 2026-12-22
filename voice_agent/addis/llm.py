@@ -3,7 +3,7 @@
 Wraps the official ``addisai`` Python SDK (``addis.chat.completions.create(..., stream=True)``). The SDK is
 synchronous, so the stream is consumed in a worker thread and bridged to asyncio; setting the stop flag
 (on interruption / cancellation) ends the thread's iteration at the next chunk.
-Note: Addis chat streaming cannot be combined with tool calls, so call control is done in ``intents.py``.
+Note: Addis chat streaming cannot be combined with tool calls; actions are routed by ``router.py`` (see hybrid mode).
 """
 from __future__ import annotations
 
@@ -66,31 +66,22 @@ class LLM(llm.LLM):
              conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS, **_: Any) -> "LLMStream":
         return LLMStream(self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options)
 
-
-class LLMStream(llm.LLMStream):
-    def __init__(self, llm_: LLM, *, chat_ctx: llm.ChatContext, tools: list, conn_options: APIConnectOptions) -> None:
-        super().__init__(llm_, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
-        self._addis = llm_
-
-    async def _run(self) -> None:
-        system, messages = chat_items_to_addis(self._chat_ctx.items)
-        if not messages:
-            messages = [{"role": "user", "content": "(the caller connected)"}]
+    async def iter_text(self, system: str, messages: list[dict]):
+        """Async generator of streamed text pieces. Cancelling the consumer stops the worker thread."""
         request_id = uuid.uuid4().hex
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
         stop = threading.Event()
-        a = self._addis
 
         def worker() -> None:
             stream = None
             try:
                 kwargs = dict(system=system, messages=messages, stream=True,
-                              temperature=a._temperature, max_tokens=a._max_tokens)
+                              temperature=self._temperature, max_tokens=self._max_tokens)
                 try:
-                    stream = a._client.chat.completions.create(target_language=a._language, **kwargs)
+                    stream = self._client.chat.completions.create(target_language=self._language, **kwargs)
                 except TypeError:        # older SDK without target_language
-                    stream = a._client.chat.completions.create(**kwargs)
+                    stream = self._client.chat.completions.create(**kwargs)
                 for chunk in stream:
                     if stop.is_set():
                         break
@@ -125,8 +116,23 @@ class LLMStream(llm.LLMStream):
                     raise APIConnectionError(f"Addis chat failed: {item}") from item
                 if first:
                     first = False
-                    log.info("Addis LLM first token after %.0f ms", (time.monotonic() - t_start) * 1000)
-                self._event_ch.send_nowait(llm.ChatChunk(
-                    id=request_id, delta=llm.ChoiceDelta(role="assistant", content=item)))
+                    log.info("Addis LLM first token after %.0f ms (req %s)", (time.monotonic() - t_start) * 1000,
+                             request_id[:6])
+                yield item
         finally:
             stop.set()
+
+
+class LLMStream(llm.LLMStream):
+    def __init__(self, llm_: LLM, *, chat_ctx: llm.ChatContext, tools: list, conn_options: APIConnectOptions) -> None:
+        super().__init__(llm_, chat_ctx=chat_ctx, tools=tools, conn_options=conn_options)
+        self._addis = llm_
+
+    async def _run(self) -> None:
+        system, messages = chat_items_to_addis(self._chat_ctx.items)
+        if not messages:
+            messages = [{"role": "user", "content": "(the caller connected)"}]
+        request_id = uuid.uuid4().hex
+        async for text in self._addis.iter_text(system, messages):
+            self._event_ch.send_nowait(llm.ChatChunk(
+                id=request_id, delta=llm.ChoiceDelta(role="assistant", content=text)))

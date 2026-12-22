@@ -38,8 +38,12 @@ def session_kwargs(param_names: Iterable[str], *, user_away_timeout: float) -> d
             "false_interruption_timeout": 1.5,
         }
         out.update({k: v for k, v in legacy.items() if k in names})
-    if "preemptive_generation" in names:      # start the LLM before the turn is fully confirmed
-        out["preemptive_generation"] = True
+    # Preemptive generation must be OFF: LiveKit enables it by default, and replies here can trigger real actions
+    # (booking, transfer) which must only ever run on the final, confirmed caller turn.
+    if "turn_handling" in names:
+        out["turn_handling"]["preemptive_generation"] = {"enabled": False}
+    elif "preemptive_generation" in names:
+        out["preemptive_generation"] = False
     if "user_away_timeout" in names:
         out["user_away_timeout"] = user_away_timeout
     return out

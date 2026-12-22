@@ -201,6 +201,12 @@ class STT(stt.STT):
             return sp[0]
         if sp:
             await sp[0].abort()
+        if self._spare_task and not self._spare_task.done():     # one is already opening: reuse it, don't open a 2nd
+            await asyncio.wait({self._spare_task}, timeout=6)
+            sp, self._spare = self._spare, None
+            if sp and sp[0].alive and sp[1] == language:
+                sp[0].set_on_partial(on_partial)
+                return sp[0]
         log.info("No warm Addis live session; opening one now (slow path)")
         return await self._open_live(language, on_partial=on_partial)
 

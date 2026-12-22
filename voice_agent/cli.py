@@ -5,6 +5,7 @@
   list-sip       show the trunks and dispatch rules
   teardown-sip   remove the trunk + dispatch rule created by setup-sip
   simulate       place a SIMULATED inbound call (no SIP provider needed) and verify the agent answers
+  smoke          LiveKit Cloud smoke test: config + connectivity + SIP trunk/rule (+ --provision) + agent registration
 """
 from __future__ import annotations
 
@@ -97,7 +98,7 @@ async def cmd_simulate(settings: Settings, caller: str, dialed: str, wav: str | 
 
     started = time.monotonic()
     print(f"Joining room {room_name} as simulated caller {caller} -> {dialed}")
-    await room.connect(settings.livekit.url, token)
+    await room.connect(livekit_admin.ws_url(settings), token)
 
     source = rtc.AudioSource(16000, 1)
     mic = rtc.LocalAudioTrack.create_audio_track("caller-mic", source)
@@ -137,6 +138,79 @@ async def cmd_simulate(settings: Settings, caller: str, dialed: str, wav: str | 
     return 0 if ok else 1
 
 
+async def cmd_smoke(settings: Settings, provision: bool, skip_trunk: bool, agent_wait: float, skip_agent: bool) -> int:
+    """One command that answers: is my LiveKit (Cloud) project, SIP setup and agent worker ready for a softphone call?"""
+    from urllib.parse import urlparse
+
+    failures = 0
+
+    def line(tag: str, name: str, detail: str = "") -> None:
+        print(f"[{tag:<4}] {name}" + (f": {detail}" if detail else ""))
+
+    print("== 1. configuration")
+    sip = settings.sip
+    try:
+        ws, http = livekit_admin.livekit_urls(settings.livekit.url)
+        cloud = urlparse(http).netloc.endswith(".livekit.cloud")
+        line("OK", "LIVEKIT_URL", f"{ws} (admin API {http}) - {'LiveKit Cloud' if cloud else 'self-hosted'}")
+    except livekit_admin.LiveKitAdminError as exc:
+        line("FAIL", "LIVEKIT_URL", str(exc))
+        return 1
+    line("OK" if settings.livekit.api_key and settings.livekit.api_secret else "FAIL", "API key/secret set")
+    line("OK", "agent name", f"{sip.agent_name!r} (dispatch rule and worker must use this same name)")
+    line("OK", "room prefix", repr(sip.room_prefix))
+    problems = livekit_admin.validate_trunk_settings(sip)
+    for pr in problems:
+        line("FAIL", "trunk settings", pr)
+    failures += len(problems)
+    if not (sip.allowed_addresses or sip.auth_username):
+        line("WARN", "trunk security", "no SIP_ALLOWED_ADDRESSES and no SIP auth: any caller reaching your SIP URI is accepted")
+
+    print("\n== 2. connectivity")
+    report = await livekit_admin.verify_connectivity(settings)
+    for c in report.checks:
+        line("OK" if c.ok else ("FAIL" if c.required else "SKIP"), c.name, c.detail)
+    failures += 0 if report.ok else 1
+
+    print("\n== 3. SIP trunk + dispatch rule")
+    try:
+        if provision:
+            result = await livekit_admin.setup_inbound_sip(settings, skip_trunk=skip_trunk)
+            line("OK", "provisioned", json.dumps(result))
+        listing = await livekit_admin.list_inbound_sip(settings)
+        trunks = [t for t in listing["trunks"] if t["name"] == sip.trunk_name]
+        rules = [r for r in listing["rules"] if r["name"] == sip.dispatch_rule_name]
+        if trunks:
+            line("OK", "inbound trunk", f"{trunks[0]['id']} numbers={trunks[0]['numbers']} allowed={trunks[0]['allowed_addresses']}")
+        elif skip_trunk or listing["trunks"]:
+            line("SKIP", "inbound trunk", f"no trunk named {sip.trunk_name!r}; found {len(listing['trunks'])} other trunk(s) (dashboard-made trunks are fine)")
+        else:
+            line("FAIL", "inbound trunk", "none found - rerun with --provision (or create one in the LiveKit Cloud dashboard)")
+            failures += 1
+        if rules:
+            line("OK", "dispatch rule", f"{rules[0]['id']} trunk_ids={rules[0]['trunk_ids'] or 'any'}")
+        else:
+            line("FAIL", "dispatch rule", "none found - rerun with --provision")
+            failures += 1
+    except livekit_admin.LiveKitAdminError as exc:
+        line("FAIL", "sip provisioning", str(exc))
+        failures += 1
+
+    print("\n== 4. agent worker registration")
+    if skip_agent:
+        line("SKIP", "agent registration", "--no-agent-check")
+    else:
+        ok, detail = await livekit_admin.check_agent_registered(settings, wait=agent_wait)
+        line("OK" if ok else "FAIL", "agent registration", detail)
+        failures += 0 if ok else 1
+
+    print("\n== next")
+    print("  SIP URI: LiveKit Cloud dashboard > Project settings, or  lk project list --json  ->  ProjectId without 'p_'  ->  sip:<that>.sip.livekit.cloud")
+    print(f"  Softphone target: sip:{(sip.inbound_numbers or ['<SIP_INBOUND_NUMBERS entry>'])[0]}@<that>.sip.livekit.cloud   (see CLOUD_TESTING.md)")
+    print("\nRESULT:", "PASS" if failures == 0 else f"{failures} problem(s) above")
+    return 0 if failures == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="voice_agent.cli", description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -146,6 +220,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="only create the dispatch rule (use when trunks are created per-organisation by the portal)")
     sub.add_parser("list-sip")
     sub.add_parser("teardown-sip")
+    sm = sub.add_parser("smoke")
+    sm.add_argument("--provision", action="store_true", help="create/update the trunk + dispatch rule first")
+    sm.add_argument("--skip-trunk", action="store_true", help="only the dispatch rule (trunk made in the Cloud dashboard)")
+    sm.add_argument("--agent-wait", type=float, default=20.0, help="seconds to wait for a worker to accept the test job")
+    sm.add_argument("--no-agent-check", action="store_true", help="skip the worker registration test")
     sim = sub.add_parser("simulate")
     sim.add_argument("--caller", default="+251911000001")
     sim.add_argument("--dialed", default=None, help="defaults to the first SIP_INBOUND_NUMBERS entry")
@@ -169,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(cmd_list(settings))
         if args.cmd == "teardown-sip":
             return asyncio.run(cmd_teardown(settings))
+        if args.cmd == "smoke":
+            return asyncio.run(cmd_smoke(settings, args.provision, args.skip_trunk, args.agent_wait, args.no_agent_check))
         if args.cmd == "simulate":
             dialed = args.dialed or (settings.sip.inbound_numbers[0] if settings.sip.inbound_numbers else "+251111234567")
             return asyncio.run(cmd_simulate(settings, args.caller, dialed, args.wav, args.wait))

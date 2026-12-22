@@ -1,8 +1,8 @@
 """Call-level state machine for one inbound call. No LiveKit imports: all I/O is injected.
 
 Responsibilities: resolve the dialed number via the Django backend, create/update the call record,
-language switching (DTMF + spoken request), emergency/human escalation, goodbye, silence and max-duration
-hangups, and exactly-once finalisation. Every backend call is best-effort: a backend outage never drops a call.
+language switching, emergency/human escalation, goodbye (all triggered by the LLM through function tools),
+silence and max-duration hangups, and exactly-once finalisation. Every backend call is best-effort: a backend outage never drops a call.
 """
 from __future__ import annotations
 
@@ -22,12 +22,22 @@ from .sip_info import CallerInfo
 log = logging.getLogger("voice_agent.call")
 
 DEFAULT_GREETING = {
-    "am": "ሰላም፣ ወደ አዲስ ኬር ሆስፒታል እንኳን ደህና መጡ። እንዴት ልርዳዎት?",
+    # The Amharic greeting doubles as the language menu (keypad). No key pressed -> the call simply continues in Amharic.
+    "am": "ሰላም፣ ወደ አዲስ ኬር ሆስፒታል እንኳን ደህና መጡ። በአማርኛ ለመቀጠል አንድ፣ በአፋን ኦሮሞ ሁለት፣ በእንግሊዝኛ ሦስት፣ "
+          "በትግርኛ አራት፣ በሲዳምኛ አምስት ይጫኑ። ወይም በአማርኛ ይናገሩ።",
     "en": "Hello, welcome to Addis Care Hospital. How can I help you today?",
     "om": "Akkam, gara Hospitaala Addis Care baga nagaan dhuftan. Akkamittan isin gargaaru?",
     "ti": "ሰላም፣ ናብ ሆስፒታል ኣዲስ ኬር እንቋዕ ደሓን መጻእኩም። ከመይ ክሕግዘኩም?",
 }
-LANGUAGE_HINT = "ለእንግሊዝኛ ሁለት ይጫኑ። For English, press two."
+
+# Spoken right after the caller presses a language key (in that language's own voice). Sidama has no reviewed text yet.
+LANGUAGE_CHOSEN = {
+    "am": "እሺ፣ በአማርኛ እንቀጥል። እንዴት ልርዳዎት?",
+    "om": "Tole, Afaan Oromootiin itti fufna. Akkamittan isin gargaaru?",
+    "ti": "ሕራይ፣ ብትግርኛ ንቕጽል። ከመይ ክሕግዘኩም?",
+    "en": "Okay, let's continue in English. How can I help you?",
+    "sid": "እሺ፣ እንቀጥል። እንዴት ልርዳዎት?",
+}
 
 
 @dataclass
@@ -75,6 +85,7 @@ class CallController:
         self._prompted_silence = False
         self._silence_task: asyncio.Task | None = None
         self._max_task: asyncio.Task | None = None
+        self._bg: set[asyncio.Task] = set()
 
     @property
     def ending(self) -> bool:
@@ -129,7 +140,7 @@ class CallController:
         await self.hang_up("max-duration")
 
     # ---- language ------------------------------------------------------------------------------
-    async def set_language(self, code: str, *, announce: bool = True) -> None:
+    async def set_language(self, code: str) -> None:
         code = languages.normalize(code, self.language)
         if code == self.language:
             return
@@ -140,37 +151,40 @@ class CallController:
             await result
         if self.call_id and self.org_id:
             await self._safe_update(language=languages.to_db_language(code))
-        if announce:
-            await self._say(intents.phrase(intents.SWITCH_CONFIRM, code))
 
-    async def on_dtmf(self, digit: str) -> None:
-        code = languages.from_dtmf(digit)
-        if code:
-            await self.set_language(code)
+    async def choose_language(self, code: str) -> None:
+        """Caller pressed a language key: switch STT, voice and prompt, then confirm in that language."""
+        if self._ending:
+            return
+        code = languages.normalize(code, self.language)
+        await self.set_language(code)                 # no-op when the language is already active
+        await self._say(LANGUAGE_CHOSEN.get(code) or LANGUAGE_CHOSEN["am"])
 
-    # ---- user turns ----------------------------------------------------------------------------
-    async def handle_user_text(self, text: str) -> bool:
-        """Return True when the turn was fully handled here (the LLM must not answer)."""
+    # ---- user turns / LLM-triggered call control -----------------------------------------------
+    def note_user_turn(self) -> None:
         self.turns += 1
         self.user_active()
-        result = intents.detect_intent(text, current_language=self.language,
-                                       extra_emergency=list(self.config.get("emergency_keywords") or []))
-        if result.intent is intents.Intent.NONE:
-            return False
-        log.info("Intent %s (%s)", result.intent.value, result.keyword)
-        if result.intent is intents.Intent.SWITCH_LANGUAGE and result.language:
-            await self.set_language(result.language)
-            return True
-        if result.intent is intents.Intent.GOODBYE:
-            self.resolution = "RESOLVED"
-            await self.hang_up("caller-goodbye")
-            return True
-        if result.intent is intents.Intent.EMERGENCY:
-            await self._say(intents.emergency_note(self.language, self.s.call.emergency_number))
-            return await self.escalate("KEYWORD_TRIGGER", note=f"Emergency keyword: {result.keyword}")
-        if result.intent is intents.Intent.HUMAN:
-            return await self.escalate("USER_REQUESTED", note="Caller asked for a person")
-        return False
+
+    def schedule(self, coro) -> None:
+        """Run call control in the background (a function tool must return before the caller hears the result)."""
+        task = asyncio.create_task(coro, name="call-control")
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    async def request_staff(self) -> bool:
+        """Caller asked for a person. Speaks the hand-off itself (transfer, or callback when no number)."""
+        ok = await self.escalate("USER_REQUESTED", note="Caller asked for a person")
+        if not ok and not self._ending:
+            await self._say(intents.phrase(intents.NO_STAFF, self.language))
+        return ok
+
+    async def emergency_handoff(self) -> bool:
+        await self._say(intents.emergency_note(self.language, self.s.call.emergency_number))
+        return await self.escalate("KEYWORD_TRIGGER", note="Emergency reported by caller")
+
+    async def caller_goodbye(self) -> None:
+        self.resolution = "RESOLVED"
+        await self.hang_up("caller-goodbye")
 
     # ---- escalation ----------------------------------------------------------------------------
     async def escalate(self, reason: str, note: str | None = None) -> bool:

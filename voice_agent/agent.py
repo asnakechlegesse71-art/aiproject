@@ -7,7 +7,7 @@ Talk to it from your terminal:    python -m voice_agent.agent console
 Lifecycle per call (see README for the full 13-step flow):
   dispatch rule creates room + dispatches this agent  ->  entrypoint() runs
   -> connect -> wait for the SIP participant -> identify caller -> resolve hospital config via Django backend
-  -> start AgentSession (Addis STT / streaming LLM / streaming TTS) -> greet -> converse
+  -> start AgentSession (Addis STT / Addis LLM / Addis TTS) -> greet -> converse
   -> end on caller hangup (participant disconnect / sip.callStatus=hangup) or agent hangup (room delete)
 """
 from __future__ import annotations
@@ -19,9 +19,9 @@ from livekit import rtc
 from livekit.agents import Agent, AgentServer, AgentSession, JobContext, JobProcess, cli, room_io
 from livekit.plugins import silero
 
-from . import addis, languages, livekit_admin
+from . import addis, keypad, languages, livekit_admin
 from .backend_client import BackendClient
-from .call_controller import LANGUAGE_HINT, CallController
+from .call_controller import CallController
 from .logging_setup import mask_number, setup_logging
 from .receptionist import build_instructions, make_agent
 from .session_config import session_kwargs, signature_params, start_kwargs
@@ -58,6 +58,16 @@ async def wait_for_caller(ctx: JobContext, settings: Settings, timeout: float = 
         return None
 
 
+def build_llm(settings: Settings, addis_key: str):
+    """Addis chat LLM with function calling."""
+    from .addis_tools_llm import AddisToolsLLM
+    a = settings.addis
+    base = addis.LLM(api_key=addis_key, language="am", temperature=a.llm_temperature,
+                     max_tokens=a.llm_max_tokens, base_url=a.base_url)
+    log.info("LLM: Addis AI with function calling (non-streaming)")
+    return AddisToolsLLM(base, max_rounds=a.tool_rounds, follow_caller=a.follow_caller_language)
+
+
 @server.rtc_session(agent_name=SETTINGS.sip.agent_name)
 async def inbound_call(ctx: JobContext) -> None:
     settings = SETTINGS
@@ -89,26 +99,30 @@ async def inbound_call(ctx: JobContext) -> None:
 
     stt_ = addis.STT(api_key=api_key, base_url=a.base_url, language="am", backend=a.stt_backend, mode=a.stt_mode,
                      chunk=a.stt_chunk, vad=vad)
-    llm_ = addis.LLM(api_key=api_key, language="am", temperature=a.llm_temperature, max_tokens=a.llm_max_tokens,
-                     base_url=a.base_url)
+    llm_ = build_llm(settings, api_key)
+    prompt_mode = "addis_tools"
     tts_lang, tts_voice = a.tts_voices["am"]
     tts_ = addis.TTS(api_key=api_key, base_url=a.base_url, language=tts_lang, voice_id=tts_voice)
 
-    session = AgentSession(
-        stt=stt_, llm=llm_, tts=tts_, vad=vad,
-        **session_kwargs(signature_params(AgentSession.__init__), user_away_timeout=settings.call.silence_prompt_seconds),
-    )
+    sk = session_kwargs(signature_params(AgentSession.__init__), user_away_timeout=settings.call.silence_prompt_seconds)
+    try:
+        session = AgentSession(stt=stt_, llm=llm_, tts=tts_, vad=vad, **sk)
+    except (TypeError, ValueError) as exc:     # this SDK release rejects the preemptive_generation option shape
+        log.warning("AgentSession rejected turn options (%s); retrying without preemptive_generation override", exc)
+        sk.get("turn_handling", {}).pop("preemptive_generation", None)
+        session = AgentSession(stt=stt_, llm=llm_, tts=tts_, vad=vad, **sk)
 
     agent_holder: dict[str, Agent] = {}
 
     async def apply_language(code: str) -> None:
         voice_lang, voice_id = a.tts_voices.get(code) or a.tts_voices["am"]
         stt_.update_options(language=languages.LANGUAGES[code].stt_code)
-        llm_.update_options(language=languages.LANGUAGES[code].chat_code)
+        if hasattr(llm_, "update_options"):
+            llm_.update_options(language=languages.LANGUAGES[code].chat_code)
         tts_.update_options(language=voice_lang, voice_id=voice_id)
         agent = agent_holder.get("agent")
         if agent is not None:
-            await agent.update_instructions(build_instructions(controller.config, code))
+            await agent.update_instructions(build_instructions(controller.config, code, settings.call.emergency_number, mode=prompt_mode))
 
     async def say(text: str) -> None:
         handle = session.say(text, allow_interruptions=False)
@@ -124,14 +138,18 @@ async def inbound_call(ctx: JobContext) -> None:
                                 say=say, apply_language=apply_language, end_room=end_room, transfer=transfer,
                                 is_test=not is_sip)
 
+    from .actions import ActionHandler
+    llm_.set_handler(ActionHandler(controller=controller, backend=backend))
+
     decision = await controller.initialize()
     if decision.language != "am":
         await apply_language(decision.language)
 
-    agent = make_agent(build_instructions(decision.agent_config, decision.language), controller)
+    agent = make_agent(build_instructions(decision.agent_config, decision.language, settings.call.emergency_number,
+                                         mode=prompt_mode), controller)
     agent_holder["agent"] = agent
 
-    # ---- events: caller input, silence, DTMF, SIP status, disconnects ------------------------
+    # ---- events: caller input, silence, SIP status, disconnects ------------------------
     @session.on("user_state_changed")
     def _on_user_state(ev) -> None:
         if ev.new_state == "away":
@@ -148,12 +166,6 @@ async def inbound_call(ctx: JobContext) -> None:
     def _on_close(ev) -> None:
         asyncio.create_task(controller.finish("agent-hangup" if controller.ending else "caller-hangup"))
 
-    @ctx.room.on("sip_dtmf_received")
-    def _on_dtmf(ev: rtc.SipDTMF) -> None:
-        if ev.participant.identity == participant.identity:
-            log.info("DTMF %s", ev.digit)
-            asyncio.create_task(controller.on_dtmf(ev.digit))
-
     @ctx.room.on("participant_attributes_changed")
     def _on_attrs(changed: dict, p: rtc.Participant) -> None:
         if p.identity != participant.identity:
@@ -164,6 +176,36 @@ async def inbound_call(ctx: JobContext) -> None:
             log.info("SIP hangup: %s", sip_diagnostics(dict(p.attributes)))
             asyncio.create_task(controller.finish("caller-hangup"))
             ctx.shutdown(reason="sip-hangup")
+
+    def _on_dtmf(ev) -> None:
+        """Keypad language choice (SIP RFC 2833 / 4733 digits). Written defensively: event attributes and the
+        interrupt signature differ between livekit releases, so nothing here may raise."""
+        try:
+            who = keypad.event_participant_identity(ev)
+            if who is not None and who != participant.identity:
+                return
+            digit = keypad.digit_from_event(ev)
+            log.info("DTMF received: %r", digit)
+            code = languages.from_dtmf(digit)
+            if code is None:
+                return                                # not a language key (1-5): ignore
+            log.info("Keypad language choice: %s -> %s", digit, code)
+
+            async def _choose() -> None:
+                await keypad.interrupt_speech(session)     # stop the menu/greeting if it is still playing
+                try:
+                    await controller.choose_language(code)  # STT + TTS voice + prompt + confirmation together
+                except Exception:  # noqa: BLE001
+                    log.exception("Keypad language switch failed")
+
+            asyncio.create_task(_choose())
+        except Exception:  # noqa: BLE001
+            log.exception("DTMF handler error")
+
+    try:
+        ctx.room.on("sip_dtmf_received", _on_dtmf)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Keypad language selection unavailable on this livekit version: %s", exc)
 
     @ctx.room.on("participant_disconnected")
     def _on_left(p: rtc.RemoteParticipant) -> None:
@@ -187,10 +229,10 @@ async def inbound_call(ctx: JobContext) -> None:
         await controller.hang_up("refused")
         return
 
-    greeting = decision.greeting
-    if decision.language == "am" and settings.call.language_hint:
-        greeting = f"{greeting} {LANGUAGE_HINT}"
-    await say(greeting)          # deterministic greeting: no LLM latency, exact hospital wording
+    try:
+        await say(decision.greeting)      # deterministic greeting: no LLM latency, exact hospital wording
+    except Exception as exc:  # noqa: BLE001 - a keypress may interrupt the greeting; that is fine
+        log.debug("Greeting interrupted: %s", exc)
     log.info("Greeting played; conversation started (language=%s)", controller.language)
 
 

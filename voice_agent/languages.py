@@ -15,21 +15,18 @@ class Language:
     code: str
     name: str
     native_name: str
-    dtmf: str
     # Languages the Addis chat endpoint documents; others are passed through and may fall back.
     chat_code: str
     stt_code: str
 
 
 LANGUAGES: dict[str, Language] = {
-    "am": Language("am", "Amharic", "አማርኛ", "1", "am", "am"),
-    "en": Language("en", "English", "English", "2", "en", "en"),
-    "om": Language("om", "Afaan Oromo", "Afaan Oromoo", "3", "om", "om"),
-    "ti": Language("ti", "Tigrinya", "ትግርኛ", "4", "ti", "ti"),
-    "sid": Language("sid", "Sidama", "Sidaamu Afoo", "5", "sid", "sid"),
+    "am": Language("am", "Amharic", "አማርኛ", "am", "am"),
+    "en": Language("en", "English", "English", "en", "en"),
+    "om": Language("om", "Afaan Oromo", "Afaan Oromoo", "om", "om"),
+    "ti": Language("ti", "Tigrinya", "ትግርኛ", "ti", "ti"),
+    "sid": Language("sid", "Sidama", "Sidaamu Afoo", "sid", "sid"),
 }
-
-_DTMF = {lang.dtmf: code for code, lang in LANGUAGES.items()}
 
 _BCP47 = {"am-et": "am", "en-us": "en", "en-gb": "en", "om-et": "om", "ti-et": "ti", "ti-er": "ti", "sid-et": "sid"}
 
@@ -51,8 +48,13 @@ def normalize(code: str | None, default: str = "am") -> str:
     return default
 
 
-def from_dtmf(digit: str) -> str | None:
-    return _DTMF.get(digit)
+# Keypad (DTMF) language choice at the start of the call: the speech recogniser cannot detect the language itself.
+DTMF_LANGUAGES = {"1": "am", "2": "om", "3": "en", "4": "ti", "5": "sid"}
+
+
+def from_dtmf(digit: str | None) -> str | None:
+    """'1'..'5' -> language code; any other key (or None) -> None."""
+    return DTMF_LANGUAGES.get((digit or "").strip()[:1])
 
 
 def to_db_language(code: str) -> str:

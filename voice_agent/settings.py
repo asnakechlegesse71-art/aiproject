@@ -90,10 +90,18 @@ class AddisSettings:
     api_key: str = ""
     base_url: str = "https://api.addisassistant.com"
     stt_backend: str = "turbo"
-    stt_mode: str = "batch"  # "batch" (default, reliable) or "live" (Scribe WebSocket per utterance, batch fallback)
+    stt_mode: str = "live"  # "live" (Scribe WebSocket per utterance, batch fallback) or "batch"
     stt_chunk: str = "320ms"
     llm_temperature: float = 0.3
     llm_max_tokens: int = 220
+    # LLM provider: "addis" (Addis AI incl. its own tool calling) or "gemini" (Gemini speaks; weaker Ethiopian languages).
+    llm_provider: str = "addis"
+    tool_rounds: int = 3
+    follow_caller_language: bool = True      # reply in the caller's language (no fixed target language)
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_thinking_budget: int = 0   # Gemini 2.5 only: 0 = thinking off (fastest); -1 = model decides
+    gemini_thinking_level: str = ""   # "" = model default; e.g. "minimal" (Gemini 3) for lowest latency
     # language code -> (addis tts language, voice id)
     tts_voices: Mapping[str, tuple[str, str]] = field(default_factory=dict)
 
@@ -112,7 +120,6 @@ class CallSettings:
     silence_hangup_seconds: float = 10.0
     allow_simulated_callers: bool = False
     fallback_language: str = "am"
-    language_hint: bool = True       # append "for English press two" to the Amharic greeting
     emergency_number: str = "907"
 
 
@@ -190,12 +197,21 @@ def load_settings(env: Mapping[str, str] | None = None, *, require_livekit: bool
         api_key=env.get("ADDIS_API_KEY", "").strip(),
         base_url=(env.get("ADDIS_BASE_URL", "").strip() or AddisSettings.base_url).rstrip("/"),
         stt_backend=env.get("ADDIS_STT_BACKEND", "").strip() or "turbo",
-        stt_mode=(env.get("ADDIS_STT_MODE", "").strip() or "batch").lower(),
+        stt_mode=(env.get("ADDIS_STT_MODE", "").strip() or "live").lower(),
         stt_chunk=env.get("ADDIS_STT_CHUNK", "").strip() or "320ms",
         llm_temperature=_float(env, "ADDIS_LLM_TEMPERATURE", 0.3),
         llm_max_tokens=_int(env, "ADDIS_LLM_MAX_TOKENS", 220),
+        llm_provider=(env.get("LLM_PROVIDER", "").strip() or "addis").lower(),
+        tool_rounds=max(1, _int(env, "ADDIS_MAX_TOOL_ROUNDS", 3)),
+        follow_caller_language=_bool(env.get("FOLLOW_CALLER_LANGUAGE"), True),
+        gemini_api_key=(env.get("GOOGLE_API_KEY", "") or env.get("GEMINI_API_KEY", "")).strip(),
+        gemini_model=env.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash",
+        gemini_thinking_budget=_int(env, "GEMINI_THINKING_BUDGET", 0),
+        gemini_thinking_level=env.get("GEMINI_THINKING_LEVEL", "").strip(),
         tts_voices=_tts_voices(env),
     )
+    if addis.llm_provider not in {"gemini", "addis"}:
+        raise ConfigError("LLM_PROVIDER must be 'addis' or 'gemini'.")
     if addis.stt_mode not in {"live", "batch"}:
         raise ConfigError("ADDIS_STT_MODE must be 'live' or 'batch'.")
 
@@ -210,7 +226,6 @@ def load_settings(env: Mapping[str, str] | None = None, *, require_livekit: bool
         silence_hangup_seconds=_float(env, "SILENCE_HANGUP_SECONDS", 10.0),
         allow_simulated_callers=_bool(env.get("ALLOW_SIMULATED_CALLERS")),
         fallback_language=env.get("DEFAULT_LANGUAGE", "").strip() or "am",
-        language_hint=_bool(env.get("LANGUAGE_HINT"), True),
         emergency_number=env.get("EMERGENCY_NUMBER", "").strip() or "907",
     )
     return Settings(livekit=lk, sip=sip, addis=addis, backend=backend, call=call,
